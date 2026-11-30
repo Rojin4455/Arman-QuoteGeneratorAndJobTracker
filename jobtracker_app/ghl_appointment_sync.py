@@ -297,10 +297,16 @@ def create_appointment_in_ghl(appointment: Appointment) -> Optional[str]:
 
 
 def update_appointment_in_ghl(
-    appointment: Appointment, changed_fields: Optional[Dict[str, Any]] = None
+    appointment: Appointment,
+    changed_fields: Optional[Dict[str, Any]] = None,
+    notify: Optional[bool] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
     Update appointment in GHL.
+
+    notify: sent as GHL's toNotify when given. False keeps GHL from messaging the customer
+    (and from running appointment automations) for internal changes such as a technician
+    swap. None keeps the default behaviour of each payload.
 
     Returns:
         (True, None) on success, or (False, error_message) on failure.
@@ -435,7 +441,10 @@ def update_appointment_in_ghl(
         assigned_user_ghl_id = get_assigned_user_ghl_id(appointment)
         if assigned_user_ghl_id:
             payload['assignedUserId'] = assigned_user_ghl_id
-    
+
+    if notify is not None:
+        payload['toNotify'] = notify
+
     try:
         response = requests.put(url, json=payload, headers=headers)
         
@@ -578,10 +587,13 @@ def _reactivate_cancelled_appointments_for_job(job) -> None:
         print(f"⚠️ [REACTIVATE APPOINTMENT] Skipped for job {job.id}: {exc}")
 
 
-def create_ghl_appointment_from_job(job) -> Optional[Appointment]:
+def create_ghl_appointment_from_job(job, notify_customer: Optional[bool] = None) -> Optional[Appointment]:
     """
     Post appointment(s) to GHL for a confirmed job and persist each created event locally.
     One job can have one linked appointment per assigned technician.
+
+    notify_customer: None = notify only if the job has no live appointment yet (first
+    booking), and then only for the first appointment created. False = never notify.
     """
     from jobtracker_app.job_appointment_utils import get_assignee_ghl_ids_without_matching_appointment
 
@@ -660,12 +672,24 @@ def create_ghl_appointment_from_job(job) -> Optional[Appointment]:
     url = "https://services.leadconnectorhq.com/calendars/events/appointments"
     assignee_ids_to_use = assigned_user_ghl_ids if assigned_user_ghl_ids else [None]
 
+    # The customer hears about a booking once. Only the first appointment of a job that has
+    # no live appointment yet notifies; appointments for extra or newly added technicians
+    # are internal and stay silent (GHL creates one appointment per technician).
+    from jobtracker_app.job_appointment_utils import appointment_belongs_to_job_contact
+
+    job_already_booked = any(
+        appointment_belongs_to_job_contact(a, job)
+        for a in Appointment.objects.filter(job_id=job.id)
+        .exclude(appointment_status='cancelled').select_related('contact')
+    )
+    notify_next = notify_customer is not False and not job_already_booked
+
     first_linked_appointment = None
     created_any = False
 
     try:
         for assigned_user_ghl_id in assignee_ids_to_use:
-            req_payload = {**payload}
+            req_payload = {**payload, "toNotify": notify_next}
             if assigned_user_ghl_id:
                 req_payload["assignedUserId"] = assigned_user_ghl_id
             print(
@@ -682,8 +706,11 @@ def create_ghl_appointment_from_job(job) -> Optional[Appointment]:
                 continue
 
             data = response.json()
-            print(f"✅ [CREATE APPOINTMENT FROM JOB] GHL API response: {data}")
+            print(
+                f"✅ [CREATE APPOINTMENT FROM JOB] GHL API response (toNotify={req_payload['toNotify']}): {data}"
+            )
             created_any = True
+            notify_next = False
             ghl_appt_id = parse_ghl_appointment_id_from_create_response(data)
             if not ghl_appt_id:
                 print(f"⚠️ [CREATE APPOINTMENT FROM JOB] Missing appointment id in response: {response.text}")
@@ -794,10 +821,12 @@ def sync_linked_appointment_from_job(job) -> Tuple[bool, Optional[str]]:
     except Exception as exc:  # never block a job save on the technician check
         print(f"⚠️ [SYNC JOB APPOINTMENT] Skipping technician check for job {job.id}: {exc}")
         free_users, orphans = [], []
-    reassign = {}
-    # Only reassign when it is unambiguous: one orphan and one free assignee.
-    if len(orphans) == 1 and len(free_users) == 1:
-        reassign[orphans[0].pk] = free_users[0]
+    # Move each removed technician's appointment to a newly added technician instead of
+    # cancelling it and booking a new one: the customer's visit is unchanged, so GHL must
+    # not send them a "cancelled" and then a "confirmed" message. Pairs in order; extra
+    # new technicians get a silent new appointment from create_ghl_appointment_from_job,
+    # extra removed ones are cancelled silently below.
+    reassign = {orphan.pk: user for orphan, user in zip(orphans, free_users)}
 
     updates = []
     for appt in appointments:
@@ -817,7 +846,8 @@ def sync_linked_appointment_from_job(job) -> Tuple[bool, Optional[str]]:
 
     for appt, changed_fields in updates:
         if appt.ghl_appointment_id and not str(appt.ghl_appointment_id).startswith("local_"):
-            ok, err = update_appointment_in_ghl(appt, changed_fields=changed_fields)
+            # Job edits (time, title, address, technician) are internal: never message the customer.
+            ok, err = update_appointment_in_ghl(appt, changed_fields=changed_fields, notify=False)
             if not ok and set(changed_fields) == {"assigned_user"}:
                 # Technician-only change GHL refused (e.g. user not on the calendar's team):
                 # don't block saving the job; leave the appointment as is.
@@ -866,7 +896,10 @@ def _cancel_removed_technician_appointments(orphans) -> None:
                 continue
             has_real_ghl_id = appt.ghl_appointment_id and not str(appt.ghl_appointment_id).startswith("local_")
             if has_real_ghl_id:
-                ok, err = update_appointment_in_ghl(appt, changed_fields={"appointment_status": "cancelled"})
+                # The job still goes ahead with its other technicians: cancel silently.
+                ok, err = update_appointment_in_ghl(
+                    appt, changed_fields={"appointment_status": "cancelled"}, notify=False
+                )
                 if not ok:
                     print(f"⚠️ [SYNC JOB APPOINTMENT] Could not cancel removed-technician appointment {appt.id}: {err}")
                     continue
@@ -885,16 +918,21 @@ def cancel_linked_appointments_before_job_delete(job) -> None:
     """
     from jobtracker_app.job_appointment_utils import appointment_belongs_to_job_contact
 
+    notified = False  # the customer gets one cancellation per job, not one per technician
     for appt in Appointment.objects.filter(job_id=job.id).exclude(
         appointment_status="cancelled"
-    ).select_related('contact'):
+    ).select_related('contact').order_by('created_at'):
         try:
             # Linked to this job but another customer's appointment: leave it alone.
             if not appointment_belongs_to_job_contact(appt, job):
                 continue
             has_real_ghl_id = appt.ghl_appointment_id and not str(appt.ghl_appointment_id).startswith("local_")
             if has_real_ghl_id:
-                ok, err = update_appointment_in_ghl(appt, changed_fields={"appointment_status": "cancelled"})
+                ok, err = update_appointment_in_ghl(
+                    appt, changed_fields={"appointment_status": "cancelled"}, notify=not notified
+                )
+                if ok:
+                    notified = True
                 if not ok and not _is_stale_ghl_event_error(err):
                     print(f"⚠️ [DELETE JOB] Could not cancel appointment {appt.id} in GHL: {err}")
                     continue
@@ -912,7 +950,9 @@ def cancel_linked_appointments_from_job(job) -> Tuple[bool, Optional[str]]:
     """
     from jobtracker_app.job_appointment_utils import appointment_belongs_to_job_contact
 
-    appointments = list(Appointment.objects.filter(job_id=job.id).select_related('contact'))
+    appointments = list(
+        Appointment.objects.filter(job_id=job.id).select_related('contact').order_by('created_at')
+    )
     if not appointments:
         return True, None
 
@@ -924,6 +964,7 @@ def cancel_linked_appointments_from_job(job) -> Tuple[bool, Optional[str]]:
     if not appointments_to_cancel:
         return True, None
 
+    notified = False  # the customer gets one cancellation per job, not one per technician
     for appt in appointments_to_cancel:
         has_real_ghl_id = (
             appt.ghl_appointment_id
@@ -933,9 +974,11 @@ def cancel_linked_appointments_from_job(job) -> Tuple[bool, Optional[str]]:
             ok, err = update_appointment_in_ghl(
                 appt,
                 changed_fields={"appointment_status": "cancelled"},
+                notify=not notified,
             )
             if not ok:
                 return False, err
+            notified = True
 
     for appt in appointments_to_cancel:
         appt.appointment_status = "cancelled"

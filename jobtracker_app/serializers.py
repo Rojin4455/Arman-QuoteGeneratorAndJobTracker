@@ -730,6 +730,13 @@ class JobSerializer(serializers.ModelSerializer):
             )
         )
 
+        # Whether the customer already has a live booking for this job, taken before the
+        # technician sync below may cancel one: appointments created after a technician
+        # change are then internal and must not send the customer a new confirmation.
+        job_was_booked = Appointment.objects.filter(job_id=instance.id).exclude(
+            appointment_status='cancelled'
+        ).exists()
+
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
 
@@ -771,7 +778,9 @@ class JobSerializer(serializers.ModelSerializer):
         if assignments_data is not None and instance.status == 'confirmed':
             try:
                 from .ghl_appointment_sync import create_ghl_appointment_from_job
-                create_ghl_appointment_from_job(instance)
+                create_ghl_appointment_from_job(
+                    instance, notify_customer=False if job_was_booked else None
+                )
             except Exception as exc:  # never fail the job save on appointment creation
                 print(f"⚠️ [JOB UPDATE] Could not create appointments for new assignees: {exc}")
 
