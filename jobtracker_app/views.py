@@ -320,6 +320,9 @@ def delete_jobs_in_series(jobs_in_series, series_label, scope='all'):
 
         print(f"Deleted {appointments_deleted_from_db} appointment(s) from database (attempted to delete {appointments_deleted_from_ghl} from GHL)")
 
+    from .ghl_appointment_sync import delete_job_technician_blocks
+    delete_job_technician_blocks(job_ids=job_ids)
+
     JobServiceItem.objects.filter(job_id__in=job_ids).delete()
     JobAssignment.objects.filter(job_id__in=job_ids).delete()
     JobOccurrence.objects.filter(job_id__in=job_ids).delete()

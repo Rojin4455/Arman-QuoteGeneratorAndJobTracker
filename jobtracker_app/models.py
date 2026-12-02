@@ -319,6 +319,37 @@ class JobAssignment(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
 
+class JobTechnicianBlock(models.Model):
+    """
+    GHL block slot holding the time of a technician who is on a job but does not hold the
+    job's customer appointment (GHL allows one technician per appointment). A block slot
+    has no contact, so it never triggers the customer's appointment workflows. GHL sends no
+    webhooks for block slots: this table is the only record of them.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    # SET_NULL: if a GHL delete failed when the job was deleted, the row still holds the
+    # GHL event id so the block can be found and removed.
+    job = models.ForeignKey(
+        Job, on_delete=models.SET_NULL, null=True, blank=True, related_name='technician_blocks'
+    )
+    user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='job_blocks')
+    ghl_user_id = models.CharField(max_length=255)
+    ghl_event_id = models.CharField(max_length=255, unique=True)
+    account = models.ForeignKey(
+        'accounts.GHLAuthCredentials', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='job_technician_blocks',
+    )
+    location_id = models.CharField(max_length=255, blank=True, default='')
+    title = models.CharField(max_length=255, blank=True, default='')
+    start_time = models.DateTimeField()
+    end_time = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Block {self.ghl_event_id} ({self.ghl_user_id}) for job {self.job_id}"
+
+
 class JobOccurrence(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name='schedule_occurrences')

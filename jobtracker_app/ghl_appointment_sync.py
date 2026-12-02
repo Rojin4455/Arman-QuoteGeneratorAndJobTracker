@@ -405,6 +405,22 @@ def update_appointment_in_ghl(
             payload['ignoreDateRange'] = True
             payload['ignoreFreeSlotValidation'] = True
             payload['toNotify'] = False
+            # "Reccuring Service Calendar" is round robin: a new time without a technician
+            # makes GHL pick one itself (verified live: a time change moved the appointment
+            # to another team member). Always resend the technician holding it.
+            if 'assignedUserId' not in payload:
+                current_ghl_user = get_assigned_user_ghl_id(appointment)
+                if current_ghl_user:
+                    payload['assignedUserId'] = current_ghl_user
+
+        # Technician change: GHL re-validates the slot when assignedUserId changes and
+        # rejects job lengths the calendar doesn't list ("Requested duration 120 does not
+        # match any configured duration option"). The move then failed and the job sync
+        # fell back to cancel + create, which fires the customer's cancellation and
+        # confirmation workflows. Times are left out so GHL does not see a reschedule.
+        if 'assignedUserId' in payload:
+            payload['ignoreDateRange'] = True
+            payload['ignoreFreeSlotValidation'] = True
 
         # If address is being updated, add location config
         if 'address' in payload and payload['address']:
@@ -532,85 +548,270 @@ def _link_existing_matching_appointments_to_job(job) -> None:
             )
 
 
+# ---------------------------------------------------------------------------
+# One customer appointment per job, block slots for the other technicians.
+#
+# GHL allows one user per appointment, and every appointment created or cancelled for a
+# contact runs the customer's workflows ("please confirm", "cancelled"). So a job has a
+# single customer appointment, held by one technician (the first one assigned), and every
+# other technician on the job gets a GHL block slot at the same time. A block slot has no
+# contact, so adding, removing or swapping those technicians never messages the customer,
+# and GHL sends no webhooks for them. Technician swaps move the customer appointment to
+# the new technician instead of cancelling it.
+# ---------------------------------------------------------------------------
+
+_JOB_OFF_SCHEDULE_STATUSES = ('cancelled', 'pending', 'onhold')
+_BLOCK_SLOT_URL = 'https://services.leadconnectorhq.com/calendars/events/block-slots'
+
+
+def _appt_ghl_user(appt) -> Optional[str]:
+    """GHL user id of the technician holding an appointment."""
+    return (appt.assigned_user.ghl_user_id if appt.assigned_user_id else None) or appt.ghl_assigned_user_id
+
+
+def _job_technicians(job) -> list:
+    """Technicians on the job that have a GHL user id, in the order they were assigned
+    (the first one holds the customer appointment). One entry per GHL user."""
+    users, seen = [], set()
+    for assignment in job.assignments.select_related('user').order_by('created_at', 'id'):
+        user = assignment.user
+        if user and user.ghl_user_id and user.ghl_user_id not in seen:
+            seen.add(user.ghl_user_id)
+            users.append(user)
+    return users
+
+
+def _live_customer_appointments(job) -> list:
+    """Live (not cancelled) appointments linked to the job for the job's own customer, oldest first."""
+    from jobtracker_app.job_appointment_utils import appointment_belongs_to_job_contact
+
+    return [
+        a for a in Appointment.objects.filter(job_id=job.id)
+        .exclude(appointment_status='cancelled')
+        .select_related('assigned_user', 'contact').order_by('created_at')
+        if appointment_belongs_to_job_contact(a, job)
+    ]
+
+
+def _block_slot_title(job) -> str:
+    parts = [job.title or 'Job', job.customer_name or '', job.customer_address or '']
+    return ' | '.join(p.strip() for p in parts if p and p.strip())[:250]
+
+
+def _block_slot_payload(job, ghl_user_id, start_time_utc, end_time_utc, location_id) -> Dict[str, Any]:
+    return {
+        'locationId': location_id,
+        'assignedUserId': ghl_user_id,
+        'title': _block_slot_title(job),
+        'startTime': format_datetime_for_ghl(start_time_utc),
+        'endTime': format_datetime_for_ghl(end_time_utc),
+    }
+
+
+def _delete_block_slot(block, credentials=None) -> bool:
+    """Delete a block slot in GHL and locally. Already gone in GHL counts as success."""
+    credentials = credentials or block.account or GHLAuthCredentials.objects.filter(
+        location_id=block.location_id
+    ).first()
+    if not credentials:
+        print(f"⚠️ [TECH BLOCK] No credentials to delete block {block.ghl_event_id}")
+        return False
+    try:
+        response = requests.delete(
+            f'https://services.leadconnectorhq.com/calendars/events/{block.ghl_event_id}',
+            headers=get_ghl_headers(credentials.access_token), json={},
+        )
+    except Exception as exc:
+        print(f"⚠️ [TECH BLOCK] Delete failed for block {block.ghl_event_id}: {exc}")
+        return False
+    gone = response.status_code == 404 or _is_stale_ghl_event_error(_parse_ghl_error_message(response))
+    if response.status_code not in (200, 204) and not gone:
+        print(f"⚠️ [TECH BLOCK] Delete failed for block {block.ghl_event_id}: {response.status_code} {response.text}")
+        return False
+    print(f"🗑️ [TECH BLOCK] Deleted block {block.ghl_event_id} ({block.ghl_user_id})")
+    block.delete()
+    return True
+
+
+def delete_job_technician_blocks(job=None, job_ids=None) -> None:
+    """Remove the technicians' block slots of a job (or of several jobs). Never raises."""
+    from jobtracker_app.models import JobTechnicianBlock
+
+    try:
+        qs = JobTechnicianBlock.objects.select_related('account')
+        qs = qs.filter(job_id__in=job_ids) if job_ids is not None else qs.filter(job_id=job.id)
+        for block in qs:
+            _delete_block_slot(block)
+    except Exception as exc:
+        print(f"⚠️ [TECH BLOCK] Could not remove blocks: {exc}")
+
+
+def sync_job_technician_blocks(job) -> None:
+    """
+    Make the job's block slots match its technicians: one block per technician on the job
+    who does not hold a live customer appointment, at the job's time. A block no longer
+    needed is moved to a technician who needs one, otherwise deleted. Never raises.
+    """
+    from jobtracker_app.models import JobTechnicianBlock
+
+    try:
+        if job.status in _JOB_OFF_SCHEDULE_STATUSES:
+            delete_job_technician_blocks(job)
+            return
+        window = compute_job_appointment_utc_window(job)
+        if not window:
+            return
+        start_time_utc, end_time_utc, credentials, location_id = window
+        headers = get_ghl_headers(credentials.access_token)
+
+        covered = {_appt_ghl_user(a) for a in _live_customer_appointments(job)}
+        needed = [u for u in _job_technicians(job) if u.ghl_user_id not in covered]
+
+        blocks = list(JobTechnicianBlock.objects.filter(job_id=job.id).order_by('created_at'))
+        kept, spare = {}, []
+        needed_ids = {u.ghl_user_id for u in needed}
+        for block in blocks:
+            if block.ghl_user_id in needed_ids and block.ghl_user_id not in kept:
+                kept[block.ghl_user_id] = block
+            else:
+                spare.append(block)
+
+        title = _block_slot_title(job)
+        for user in needed:
+            block = kept.get(user.ghl_user_id)
+            if block is None and spare:
+                block = spare.pop(0)  # re-point a block no longer needed
+            payload = _block_slot_payload(job, user.ghl_user_id, start_time_utc, end_time_utc, location_id)
+            if block is None:
+                response = requests.post(_BLOCK_SLOT_URL, json=payload, headers=headers)
+                if response.status_code not in (200, 201):
+                    print(f"⚠️ [TECH BLOCK] Could not block {user.ghl_user_id} for job {job.id}: "
+                          f"{response.status_code} {response.text}")
+                    continue
+                event_id = (response.json() or {}).get('id')
+                if not event_id:
+                    print(f"⚠️ [TECH BLOCK] Block create returned no id for job {job.id}: {response.text}")
+                    continue
+                JobTechnicianBlock.objects.create(
+                    job=job, user=user, ghl_user_id=user.ghl_user_id, ghl_event_id=event_id,
+                    account=credentials, location_id=location_id,
+                    start_time=start_time_utc, end_time=end_time_utc, title=title,
+                )
+                print(f"🧱 [TECH BLOCK] Blocked {user.ghl_user_id} for job {job.id} ({event_id})")
+                continue
+
+            unchanged = (
+                block.ghl_user_id == user.ghl_user_id and block.start_time == start_time_utc
+                and block.end_time == end_time_utc and block.title == title
+            )
+            if unchanged:
+                continue
+            response = requests.put(f'{_BLOCK_SLOT_URL}/{block.ghl_event_id}', json=payload, headers=headers)
+            if response.status_code not in (200, 201):
+                print(f"⚠️ [TECH BLOCK] Could not update block {block.ghl_event_id}: "
+                      f"{response.status_code} {response.text}")
+                continue
+            block.user, block.ghl_user_id = user, user.ghl_user_id
+            block.start_time, block.end_time, block.title = start_time_utc, end_time_utc, title
+            block.account, block.location_id = credentials, location_id
+            block.save()
+            print(f"🧱 [TECH BLOCK] Updated block {block.ghl_event_id} -> {user.ghl_user_id} for job {job.id}")
+
+        for block in spare:
+            _delete_block_slot(block, credentials)
+    except Exception as exc:
+        print(f"⚠️ [TECH BLOCK] Sync skipped for job {job.id}: {exc}")
+
+
 def _reactivate_cancelled_appointments_for_job(job) -> None:
     """
-    A job's appointments are cancelled when it leaves the schedule (pending / on hold /
-    cancelled, or a technician is removed). When it is confirmed again, or the technician
-    is put back, re-open the same GHL event at the job's current time instead of creating
-    a duplicate. Only for technicians currently on the job that have no live appointment.
-    Best effort: failures are logged and the normal create step covers the assignee.
+    A job's customer appointment is cancelled when the job leaves the schedule (pending /
+    on hold / cancelled). When it is confirmed again, re-open that same GHL event at the
+    job's current time instead of booking a new one. Only when the job has no live customer
+    appointment, and only one: a job has a single customer appointment. Prefers one held
+    by a technician still on the job; otherwise it is handed to the first technician.
+    Best effort: failures are logged and the create step books a new appointment.
     """
     from jobtracker_app.job_appointment_utils import appointment_belongs_to_job_contact
 
     try:
+        if _live_customer_appointments(job):
+            return
         window = compute_job_appointment_utc_window(job)
         if not window:
             return
         start_time_utc, end_time_utc, _credentials, _location_id = window
 
-        def _ghl_user(a):
-            return (a.assigned_user.ghl_user_id if a.assigned_user_id else None) or a.ghl_assigned_user_id
+        technicians = _job_technicians(job)
+        order = {u.ghl_user_id: i for i, u in enumerate(technicians)}
+        cancelled = [
+            a for a in Appointment.objects.filter(job_id=job.id, appointment_status='cancelled')
+            .select_related('assigned_user', 'contact').order_by('-updated_at')
+            if appointment_belongs_to_job_contact(a, job)
+            and a.ghl_appointment_id and not str(a.ghl_appointment_id).startswith('local_')
+        ]
+        if not cancelled:
+            return
+        cancelled.sort(key=lambda a: order.get(_appt_ghl_user(a), len(order)))
+        appt = cancelled[0]
 
-        current_ghl_ids = {
-            a.user.ghl_user_id for a in job.assignments.select_related('user')
-            if a.user and a.user.ghl_user_id
-        }
-        linked = list(Appointment.objects.filter(job_id=job.id).select_related('assigned_user', 'contact'))
-        live_users = {_ghl_user(a) for a in linked if a.appointment_status != 'cancelled'}
-
-        for appt in linked:
-            if appt.appointment_status != 'cancelled':
-                continue
-            ghl_user = _ghl_user(appt)
-            if not ghl_user or ghl_user not in current_ghl_ids or ghl_user in live_users:
-                continue
-            if not appointment_belongs_to_job_contact(appt, job):
-                continue
-            if not appt.ghl_appointment_id or str(appt.ghl_appointment_id).startswith('local_'):
-                continue
-            ok, err = update_appointment_in_ghl(appt, changed_fields={
-                'appointment_status': 'confirmed',
-                'start_time': start_time_utc,
-                'end_time': end_time_utc,
-            })
-            if not ok:
-                print(f"⚠️ [REACTIVATE APPOINTMENT] Could not re-open appointment {appt.id} in GHL: {err}")
-                continue
-            appt.appointment_status = 'confirmed'
-            appt.start_time = start_time_utc
-            appt.end_time = end_time_utc
-            appt._skip_ghl_sync = True
-            appt.save(update_fields=['appointment_status', 'start_time', 'end_time', 'updated_at'])
-            live_users.add(ghl_user)
-            print(f"♻️ [REACTIVATE APPOINTMENT] Re-opened appointment {appt.id} for job {job.id}")
+        changed = {'appointment_status': 'confirmed', 'start_time': start_time_utc, 'end_time': end_time_utc}
+        if technicians and _appt_ghl_user(appt) not in order:
+            changed['assigned_user'] = technicians[0]
+        ok, err = update_appointment_in_ghl(appt, changed_fields=changed)
+        if not ok:
+            print(f"⚠️ [REACTIVATE APPOINTMENT] Could not re-open appointment {appt.id} in GHL: {err}")
+            return
+        appt.appointment_status = 'confirmed'
+        appt.start_time = start_time_utc
+        appt.end_time = end_time_utc
+        if 'assigned_user' in changed:
+            appt.assigned_user = technicians[0]
+            appt.ghl_assigned_user_id = technicians[0].ghl_user_id
+        appt._skip_ghl_sync = True
+        appt.save()
+        print(f"♻️ [REACTIVATE APPOINTMENT] Re-opened appointment {appt.id} for job {job.id}")
     except Exception as exc:
         print(f"⚠️ [REACTIVATE APPOINTMENT] Skipped for job {job.id}: {exc}")
 
 
 def create_ghl_appointment_from_job(job, notify_customer: Optional[bool] = None) -> Optional[Appointment]:
     """
-    Post appointment(s) to GHL for a confirmed job and persist each created event locally.
-    One job can have one linked appointment per assigned technician.
+    Make sure a confirmed job is on the GHL calendar: one customer appointment, held by the
+    first technician, and a block slot for every other technician.
 
-    notify_customer: None = notify only if the job has no live appointment yet (first
-    booking), and then only for the first appointment created. False = never notify.
+    notify_customer: None = the customer is notified only when the job gets its first
+    customer appointment (a new booking). False = never notify.
     """
-    from jobtracker_app.job_appointment_utils import get_assignee_ghl_ids_without_matching_appointment
-
     print(f"📅 [CREATE APPOINTMENT FROM JOB] Starting for job {job.id}")
 
     _link_existing_matching_appointments_to_job(job)
     _reactivate_cancelled_appointments_for_job(job)
 
-    assigned_user_ghl_ids = get_assignee_ghl_ids_without_matching_appointment(job)
-    if not assigned_user_ghl_ids:
-        existing = Appointment.objects.filter(job_id=job.id).first()
+    live = _live_customer_appointments(job)
+    if live:
         print(
-            f"⚠️ [CREATE APPOINTMENT FROM JOB] All assignees already have matching appointment(s) "
-            f"for job {job.id}, skipping GHL create"
+            f"ℹ️ [CREATE APPOINTMENT FROM JOB] Job {job.id} already has its customer appointment "
+            f"({live[0].ghl_appointment_id}); syncing technician blocks only"
         )
-        return existing
+        sync_job_technician_blocks(job)
+        return live[0]
 
+    technicians = _job_technicians(job)
+    if not technicians:
+        # Nobody to hold the appointment yet (e.g. a job created as confirmed: this runs
+        # before its technicians are saved). Booked when technicians are assigned.
+        print(f"⚠️ [CREATE APPOINTMENT FROM JOB] No technician with a GHL user on job {job.id}, skipping GHL create")
+        return None
+    appointment = _create_customer_appointment(
+        job, technicians[0].ghl_user_id, notify=notify_customer is not False
+    )
+    sync_job_technician_blocks(job)
+    return appointment
+
+
+def _create_customer_appointment(job, assigned_user_ghl_id: Optional[str], notify: bool) -> Optional[Appointment]:
+    """Book the job's single customer appointment in GHL and save it locally."""
     window = compute_job_appointment_utc_window(job)
     if not window:
         return None
@@ -624,8 +825,8 @@ def create_ghl_appointment_from_job(job, notify_customer: Optional[bool] = None)
         print("⚠️ [CREATE APPOINTMENT FROM JOB] No GHL contact ID found for job")
 
     print(
-        f"📍 [CREATE APPOINTMENT FROM JOB] Creating appointment for {len(assigned_user_ghl_ids)} "
-        f"assignee(s): {assigned_user_ghl_ids}"
+        f"📍 [CREATE APPOINTMENT FROM JOB] Creating the customer appointment for technician "
+        f"{assigned_user_ghl_id} (notify={notify})"
     )
 
     calendar = Calendar.objects.filter(
@@ -670,19 +871,8 @@ def create_ghl_appointment_from_job(job, notify_customer: Optional[bool] = None)
 
     headers = get_ghl_headers(credentials.access_token)
     url = "https://services.leadconnectorhq.com/calendars/events/appointments"
-    assignee_ids_to_use = assigned_user_ghl_ids if assigned_user_ghl_ids else [None]
-
-    # The customer hears about a booking once. Only the first appointment of a job that has
-    # no live appointment yet notifies; appointments for extra or newly added technicians
-    # are internal and stay silent (GHL creates one appointment per technician).
-    from jobtracker_app.job_appointment_utils import appointment_belongs_to_job_contact
-
-    job_already_booked = any(
-        appointment_belongs_to_job_contact(a, job)
-        for a in Appointment.objects.filter(job_id=job.id)
-        .exclude(appointment_status='cancelled').select_related('contact')
-    )
-    notify_next = notify_customer is not False and not job_already_booked
+    assignee_ids_to_use = [assigned_user_ghl_id]
+    notify_next = notify
 
     first_linked_appointment = None
     created_any = False
@@ -785,6 +975,7 @@ def sync_linked_appointment_from_job(job) -> Tuple[bool, Optional[str]]:
         if appointment_belongs_to_job_contact(a, job)
     ]
     if not appointments:
+        sync_job_technician_blocks(job)
         return True, None
 
     window = compute_job_appointment_utc_window(job)
@@ -801,16 +992,11 @@ def sync_linked_appointment_from_job(job) -> Tuple[bool, Optional[str]]:
     new_address = job.customer_address or "Zoom"
 
     # Technician changes: re-point an appointment whose technician is no longer on the job
-    # to an assignee (with a GHL user id) that has no linked appointment yet. Users are
-    # compared by GHL user id because the same person can exist as several User rows.
-    def _appt_ghl_user(a):
-        return (a.assigned_user.ghl_user_id if a.assigned_user_id else None) or a.ghl_assigned_user_id
-
+    # to an assignee (with a GHL user id) that has no linked appointment yet, first assigned
+    # first. Users are compared by GHL user id because the same person can exist as several
+    # User rows. Technicians without the appointment get block slots (synced at the end).
     try:
-        current_users = [
-            a.user for a in job.assignments.select_related('user')
-            if a.user and a.user.ghl_user_id
-        ]
+        current_users = _job_technicians(job)
         current_ghl_ids = {u.ghl_user_id for u in current_users}
         covered = {_appt_ghl_user(a) for a in appointments}
         free_users = [u for u in current_users if u.ghl_user_id not in covered]
@@ -824,8 +1010,8 @@ def sync_linked_appointment_from_job(job) -> Tuple[bool, Optional[str]]:
     # Move each removed technician's appointment to a newly added technician instead of
     # cancelling it and booking a new one: the customer's visit is unchanged, so GHL must
     # not send them a "cancelled" and then a "confirmed" message. Pairs in order; extra
-    # new technicians get a silent new appointment from create_ghl_appointment_from_job,
-    # extra removed ones are cancelled silently below.
+    # new technicians get block slots, extra removed ones (only on older jobs that still
+    # have one customer appointment per technician) are cancelled below.
     reassign = {orphan.pk: user for orphan, user in zip(orphans, free_users)}
 
     updates = []
@@ -850,9 +1036,11 @@ def sync_linked_appointment_from_job(job) -> Tuple[bool, Optional[str]]:
             ok, err = update_appointment_in_ghl(appt, changed_fields=changed_fields, notify=False)
             if not ok and set(changed_fields) == {"assigned_user"}:
                 # Technician-only change GHL refused (e.g. user not on the calendar's team):
-                # don't block saving the job; leave the appointment as is.
+                # don't block saving the job; leave the appointment as is, and never cancel
+                # it for that (a cancel would message the customer). Retried on the next save.
                 print(f"⚠️ [SYNC JOB APPOINTMENT] Could not reassign appointment {appt.id} in GHL: {err}")
                 changed_fields.pop("assigned_user")
+                appt._reassign_failed = True
                 continue
             if not ok and _is_stale_ghl_event_error(err):
                 ok, err = _recreate_appointment_in_ghl(appt, changed_fields=changed_fields)
@@ -877,7 +1065,16 @@ def sync_linked_appointment_from_job(job) -> Tuple[bool, Optional[str]]:
         appt._skip_ghl_sync = True
         appt.save()
 
-    _cancel_removed_technician_appointments(orphans)
+    # A job keeps its customer appointment: never cancel the last live one (e.g. every
+    # technician was removed). Only surplus appointments of older jobs are cancelled.
+    to_cancel = [
+        a for a in orphans
+        if not getattr(a, "_reassigned", False) and not getattr(a, "_reassign_failed", False)
+    ]
+    if len(to_cancel) == len(appointments):
+        to_cancel = to_cancel[1:]
+    _cancel_removed_technician_appointments(to_cancel)
+    sync_job_technician_blocks(job)
     return True, None
 
 
@@ -942,12 +1139,20 @@ def cancel_linked_appointments_before_job_delete(job) -> None:
         except Exception as exc:
             print(f"⚠️ [DELETE JOB] Cancel failed for appointment {appt.id}: {exc}")
 
+    delete_job_technician_blocks(job)
+
 
 def cancel_linked_appointments_from_job(job) -> Tuple[bool, Optional[str]]:
     """
-    When a job is cancelled, cancel every linked Appointment in GHL and locally.
+    When a job is cancelled, cancel every linked Appointment in GHL and locally, and
+    remove the technicians' block slots.
     Local rows are updated only after the GHL updates succeed.
     """
+    delete_job_technician_blocks(job)
+    return _cancel_customer_appointments_for_job(job)
+
+
+def _cancel_customer_appointments_for_job(job) -> Tuple[bool, Optional[str]]:
     from jobtracker_app.job_appointment_utils import appointment_belongs_to_job_contact
 
     appointments = list(
