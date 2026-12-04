@@ -94,6 +94,18 @@ def _extract_invoice_reference_data(response_data):
 
 
 @shared_task
+def sync_ghl_contact_job_fields():
+    """
+    Daily: move each GHL contact's Job Scheduled Date / Status / Title / Location to the
+    customer's next upcoming job (a day after the current one is finished).
+    Only accounts with the "Job Scheduled Date" custom field.
+    """
+    from .ghl_contact_job_fields import sync_all_contact_job_fields
+
+    return sync_all_contact_job_fields()
+
+
+@shared_task
 def update_jobs_to_service_due():
     """
     Update jobs with status 'confirmed' to 'service_due' 

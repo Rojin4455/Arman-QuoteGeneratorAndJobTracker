@@ -220,24 +220,45 @@ def _trigger_invoice_on_completion(sender, instance, created, **kwargs):
 
 @receiver(post_save, sender=Job)
 def _update_ghl_custom_fields_on_job_change(sender, instance, created, **kwargs):
-    """Update GHL contact custom fields when job status, title, or address changes"""
-    
-    # Skip if job was just created (no previous values to compare)
-    if created:
-        return
-    
+    """
+    Update GHL contact custom fields when job status, title, or address changes.
+
+    Accounts with the "Job Scheduled Date" custom field also get the job date, and the
+    contact shows one job only: the one in work or the nearest upcoming one
+    (see ghl_contact_job_fields). For them a new job and a new job date count too.
+    """
     # Check if any relevant fields changed
     previous_status = getattr(instance, "_previous_status", None)
     previous_title = getattr(instance, "_previous_title", None)
     previous_customer_address = getattr(instance, "_previous_customer_address", None)
-    
-    status_changed = previous_status != instance.status
-    title_changed = previous_title != instance.title
-    address_changed = previous_customer_address != instance.customer_address
-    
+    previous_scheduled_at = getattr(instance, "_previous_scheduled_at", None)
+
+    # A new job has no previous values to compare
+    status_changed = not created and previous_status != instance.status
+    title_changed = not created and previous_title != instance.title
+    address_changed = not created and previous_customer_address != instance.customer_address
+    schedule_changed = not created and previous_scheduled_at != instance.scheduled_at
+
     # Only proceed if at least one relevant field changed
-    if not (status_changed or title_changed or address_changed):
+    if not (created or status_changed or title_changed or address_changed or schedule_changed):
         return
+
+    if not instance.ghl_contact_id:
+        return
+
+    if not (status_changed or title_changed or address_changed):
+        # New job / new date only matter to accounts with the "Job Scheduled Date" field.
+        if not GHLCustomField.objects.filter(
+            account_id=instance.account_id, field_name='Job Scheduled Date', is_active=True
+        ).exists():
+            return
+
+    from .ghl_contact_job_fields import (
+        build_job_custom_fields,
+        contact_job_enabled,
+        get_field_ids,
+        job_to_show_on_contact,
+    )
     
     print(f"🔄 [GHL CUSTOM FIELDS] Job fields changed | job_id={instance.id}")
     print(f"   Status: {previous_status} → {instance.status}")
@@ -295,6 +316,18 @@ def _update_ghl_custom_fields_on_job_change(sender, instance, created, **kwargs)
         print(f"⚠️ [GHL CUSTOM FIELDS] Multiple credentials found for location_id: {location_id}, using first")
         credentials = GHLAuthCredentials.objects.filter(location_id=location_id).first()
     
+    # Which job the contact shows. Without the "Job Scheduled Date" field: the saved job,
+    # on status / title / address changes only (as before).
+    source = instance
+    contact_job_field_ids = get_field_ids(credentials)
+    if contact_job_enabled(contact_job_field_ids):
+        source = job_to_show_on_contact(instance, credentials, created, status_changed, schedule_changed)
+        if source is None:
+            print(f"ℹ️ [GHL CUSTOM FIELDS] Contact shows an earlier job, nothing to update | job_id={instance.id}")
+            return
+    elif created or not (status_changed or title_changed or address_changed):
+        return
+
     # Get custom field mappings for this account
     custom_fields_mapping = {}
     try:
@@ -346,31 +379,12 @@ def _update_ghl_custom_fields_on_job_change(sender, instance, created, **kwargs)
     # Build custom fields payload
     custom_fields = []
     
-    # Add Job Location (customer_address)
-    if 'job_location' in custom_fields_mapping and instance.customer_address:
-        custom_fields.append({
-            "id": custom_fields_mapping['job_location'],
-            "field_value": instance.customer_address
-        })
-        print(f"   📍 Adding Job Location: {instance.customer_address}")
-    
-    # Add Job Title
-    if 'job_title' in custom_fields_mapping and instance.title:
-        custom_fields.append({
-            "id": custom_fields_mapping['job_title'],
-            "field_value": instance.title
-        })
-        print(f"   📝 Adding Job Title: {instance.title}")
-    
-    # Add Job Status
-    if 'job_status' in custom_fields_mapping and instance.status:
-        # Map internal status to display-friendly status
-        status_display = dict(Job.STATUS_CHOICES).get(instance.status, instance.status)
-        custom_fields.append({
-            "id": custom_fields_mapping['job_status'],
-            "field_value": status_display
-        })
-        print(f"   📊 Adding Job Status: {status_display}")
+    # Job Location, Job Title, Job Status (+ Job Scheduled Date when the account has it)
+    custom_fields.extend(build_job_custom_fields(source, contact_job_field_ids))
+    print(
+        f"   📍 Job Location: {source.customer_address} | 📝 Job Title: {source.title} | "
+        f"📊 Job Status: {source.get_status_display()} | 📅 Job date: {source.scheduled_at} | job_id={source.id}"
+    )
 
     # Add "Job Completed Date" (6XTylwoqW6k15Dznugee) only when status is completed and job is one-time
     if status_changed and instance.status == 'completed' and instance.job_type == 'one_time':

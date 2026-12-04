@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 from pathlib import Path
 from decouple import config
 from datetime import timedelta
+from celery.schedules import crontab
 
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -269,6 +270,10 @@ CELERY_BEAT_SCHEDULE = {
     'refresh-agency-tokens-every-10-hours': {
         'task': 'accounts.tasks.refresh_agency_tokens',
         'schedule': timedelta(hours=10),
+    },
+    'sync-ghl-contact-job-fields-daily': {
+        'task': 'jobtracker_app.tasks.sync_ghl_contact_job_fields',
+        'schedule': crontab(hour=8, minute=30),  # 08:30 UTC = 2:30 AM in Houston
     },
 }
 
