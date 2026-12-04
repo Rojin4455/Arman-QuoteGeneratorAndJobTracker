@@ -593,6 +593,35 @@ def _live_customer_appointments(job) -> list:
     ]
 
 
+def _has_real_ghl_id(appt) -> bool:
+    return bool(appt.ghl_appointment_id) and not str(appt.ghl_appointment_id).startswith('local_')
+
+
+def _remove_customer_appointment(appt) -> Tuple[bool, Optional[str]]:
+    """
+    Delete a customer appointment in GHL and locally. Unlike a cancel, GHL sends the
+    customer nothing for a deleted appointment (verified live with a real inbox).
+    """
+    if _has_real_ghl_id(appt):
+        credentials = get_ghl_credentials_for_appointment(appt)
+        if not credentials:
+            return False, 'No GHL credentials for the appointment'
+        try:
+            response = requests.delete(
+                f'https://services.leadconnectorhq.com/calendars/events/{appt.ghl_appointment_id}',
+                headers=get_ghl_headers(credentials.access_token), json={},
+            )
+        except Exception as exc:
+            return False, str(exc)
+        if response.status_code not in (200, 204):
+            err = _parse_ghl_error_message(response)
+            if not _is_stale_ghl_event_error(err):  # already gone in GHL is fine
+                return False, err
+    appt._skip_ghl_sync = True
+    appt.delete()
+    return True, None
+
+
 def _block_slot_title(job) -> str:
     parts = [job.title or 'Job', job.customer_name or '', job.customer_address or '']
     return ' | '.join(p.strip() for p in parts if p and p.strip())[:250]
@@ -775,6 +804,32 @@ def _reactivate_cancelled_appointments_for_job(job) -> None:
         print(f"⚠️ [REACTIVATE APPOINTMENT] Skipped for job {job.id}: {exc}")
 
 
+def _confirm_unconfirmed_appointments_for_job(job) -> None:
+    """
+    A job moved back to pending keeps its customer appointment as "unconfirmed" in GHL
+    (see cancel_linked_appointments_from_job). Confirmed again: set it back to confirmed.
+    Same GHL event, so the customer is not booked or messaged a second time.
+    Best effort: failures are logged.
+    """
+    for appt in _live_customer_appointments(job):
+        if appt.appointment_status != 'new':
+            continue
+        try:
+            if _has_real_ghl_id(appt):
+                ok, err = update_appointment_in_ghl(
+                    appt, changed_fields={'appointment_status': 'confirmed'}, notify=False
+                )
+                if not ok:
+                    print(f"⚠️ [CONFIRM APPOINTMENT] Could not confirm appointment {appt.id} in GHL: {err}")
+                    continue
+            appt.appointment_status = 'confirmed'
+            appt._skip_ghl_sync = True
+            appt.save(update_fields=['appointment_status', 'updated_at'])
+            print(f"✅ [CONFIRM APPOINTMENT] Appointment {appt.id} confirmed again for job {job.id}")
+        except Exception as exc:
+            print(f"⚠️ [CONFIRM APPOINTMENT] Skipped appointment {appt.id}: {exc}")
+
+
 def create_ghl_appointment_from_job(job, notify_customer: Optional[bool] = None) -> Optional[Appointment]:
     """
     Make sure a confirmed job is on the GHL calendar: one customer appointment, held by the
@@ -787,6 +842,7 @@ def create_ghl_appointment_from_job(job, notify_customer: Optional[bool] = None)
 
     _link_existing_matching_appointments_to_job(job)
     _reactivate_cancelled_appointments_for_job(job)
+    _confirm_unconfirmed_appointments_for_job(job)
 
     live = _live_customer_appointments(job)
     if live:
@@ -1123,6 +1179,12 @@ def cancel_linked_appointments_before_job_delete(job) -> None:
             # Linked to this job but another customer's appointment: leave it alone.
             if not appointment_belongs_to_job_contact(appt, job):
                 continue
+            if appt.appointment_status == 'new':
+                # Unconfirmed (job was pending): removed without the cancellation email.
+                ok, err = _remove_customer_appointment(appt)
+                if not ok:
+                    print(f"⚠️ [DELETE JOB] Could not remove appointment {appt.id} in GHL: {err}")
+                continue
             has_real_ghl_id = appt.ghl_appointment_id and not str(appt.ghl_appointment_id).startswith("local_")
             if has_real_ghl_id:
                 ok, err = update_appointment_in_ghl(
@@ -1144,12 +1206,48 @@ def cancel_linked_appointments_before_job_delete(job) -> None:
 
 def cancel_linked_appointments_from_job(job) -> Tuple[bool, Optional[str]]:
     """
-    When a job is cancelled, cancel every linked Appointment in GHL and locally, and
-    remove the technicians' block slots.
-    Local rows are updated only after the GHL updates succeed.
+    When a job leaves the schedule, take its customer appointment off the GHL calendar and
+    remove the technicians' block slots. Local rows change only after GHL succeeds.
+
+    GHL emails the customer "your appointment has been cancelled" whenever an appointment
+    becomes cancelled, whatever toNotify says (verified live). Only a real cancellation
+    may do that:
+    - cancelled: the appointment is cancelled, the customer gets one email.
+    - pending:   the appointment becomes "unconfirmed". No email. Staff confirm a job to
+                 send the confirmation text and move it back to pending until the customer
+                 answers; confirming again flips the same appointment back.
+    - on hold:   the appointment is deleted. No email. Confirming later books a new one.
     """
     delete_job_technician_blocks(job)
+    if job.status == 'pending':
+        return _unconfirm_customer_appointments_for_job(job)
+    if job.status == 'onhold':
+        return _remove_customer_appointments_for_job(job)
     return _cancel_customer_appointments_for_job(job)
+
+
+def _unconfirm_customer_appointments_for_job(job) -> Tuple[bool, Optional[str]]:
+    for appt in _live_customer_appointments(job):
+        if appt.appointment_status != 'confirmed':
+            continue
+        if _has_real_ghl_id(appt):
+            ok, err = update_appointment_in_ghl(
+                appt, changed_fields={'appointment_status': 'new'}, notify=False
+            )
+            if not ok:
+                return False, err
+        appt.appointment_status = 'new'
+        appt._skip_ghl_sync = True
+        appt.save(update_fields=['appointment_status', 'updated_at'])
+    return True, None
+
+
+def _remove_customer_appointments_for_job(job) -> Tuple[bool, Optional[str]]:
+    for appt in _live_customer_appointments(job):
+        ok, err = _remove_customer_appointment(appt)
+        if not ok:
+            return False, err
+    return True, None
 
 
 def _cancel_customer_appointments_for_job(job) -> Tuple[bool, Optional[str]]:
@@ -1168,6 +1266,14 @@ def _cancel_customer_appointments_for_job(job) -> Tuple[bool, Optional[str]]:
     ]
     if not appointments_to_cancel:
         return True, None
+
+    # Unconfirmed (job was pending): the customer never had a confirmed visit, so it is
+    # removed without the cancellation email.
+    for appt in [a for a in appointments_to_cancel if a.appointment_status == 'new']:
+        ok, err = _remove_customer_appointment(appt)
+        if not ok:
+            return False, err
+    appointments_to_cancel = [a for a in appointments_to_cancel if a.appointment_status != 'new']
 
     notified = False  # the customer gets one cancellation per job, not one per technician
     for appt in appointments_to_cancel:
